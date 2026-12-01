@@ -6,18 +6,21 @@ Follows NiuPay's published guide (github.com/sreejesh-s/niupay, README):
 - NiuPay POSTs a signed notification to our responseUrl;
 - GET api/payments is "the only answer to trust before you deliver".
 
-Keeps the API key in env; never logs it or a raw body.
+The API key, the notification secret and the mode come from what the
+platform owner saved on /platform.html, else from .env (platform_settings).
+Never logs a key or a raw body.
 """
 from __future__ import annotations
 
 import base64
 import hashlib
 import hmac
-import os
 import time
 from typing import Any
 
 import httpx
+
+import platform_settings
 
 NIUPAY_BASE = "https://niupay.me/api"
 NIUPAY_URL = f"{NIUPAY_BASE}/requestKnet"
@@ -37,11 +40,18 @@ class NiuPayAuthError(NiuPayError):
     """NiuPay answered 401: the API key is wrong or missing."""
 
 
-def _env(name: str) -> str:
-    val = os.environ.get(name, "")
-    if not val:
-        raise RuntimeError(f"{name} env var not set")
-    return val
+def api_key() -> str:
+    return platform_settings.get("niupay_api_key")
+
+
+def notify_secret() -> str:
+    """NiuPay's notification secret: the key its notifications are signed with."""
+    return platform_settings.get("niupay_notify_secret")
+
+
+def mode() -> int:
+    """1 = KNET test terminal, 2 = live. Anything else is test."""
+    return 2 if platform_settings.get("niupay_mode") == "2" else 1
 
 
 def create_knet_request(
@@ -56,9 +66,12 @@ def create_knet_request(
 
     Raises httpx.HTTPStatusError on non-2xx, httpx.RequestError on network failure.
     """
+    key = api_key()
+    if not key:
+        raise RuntimeError("no NiuPay API key configured")
     payload = {
-        "apikey":      _env("NIUPAY_API_KEY"),
-        "type":        int(os.getenv("NIUPAY_MODE", "1")),
+        "apikey":      key,
+        "type":        mode(),
         "trackid":     trackid,
         "amount":      f"{amount_kwd}.000",
         "language":    1,
@@ -92,7 +105,7 @@ def get_payment(
         url, params = f"{NIUPAY_BASE}/payments/{payment_id}", None
     else:
         url, params = f"{NIUPAY_BASE}/payments", {"trackid": trackid}
-    key = os.environ.get("NIUPAY_API_KEY", "")
+    key = api_key()
     if not key:
         raise NiuPayAuthError("no NiuPay API key configured")
     headers = {"Authorization": f"Bearer {key}", "Accept": "application/json"}

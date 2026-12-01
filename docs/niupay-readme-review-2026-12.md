@@ -34,7 +34,7 @@ are from that commit.
 
 ## Needs a live check with real keys
 
-1. Set `NIUPAY_NOTIFY_SECRET`. Until it is set, signatures are not checked and the `?s=` secret is what admits notifications.
+1. Paste NiuPay's notification secret on the key page (or set `NIUPAY_NOTIFY_SECRET`). Until it is set, signatures are not checked and the `?s=` secret is what admits notifications.
 2. Make a KNET **test** payment (`NIUPAY_MODE=1`, card `888888 0000000001`, 09/30, any PIN) end to end. It should show that:
    - requestKnet accepts the new `successUrl`/`errorUrl`;
    - the notification's signature verifies, which proves the secret and raw-body handling;
@@ -44,3 +44,46 @@ are from that commit.
 4. Retries are off unless NiuPay turns them on for us. Ask NiuPay to turn them on if we want a 503 to be retried. The poll and the background pass cover it either way.
 5. DNS on the LXC is flaky. A failed status check shows as "still processing" on the return page and is retried by the background pass, so it is not a lost payment.
 6. Production's one pending payment, from 2026-05-23, is older than the 3-day window, so the background pass leaves it alone.
+
+## The owner's key page (`/platform.html`)
+
+A page on the dashboard's domain, `app.khanshoof.com/platform.html`, where the
+platform owner pastes NiuPay's API key and notification secret and picks Test
+or Live. The keys are the platform's, not any organization's, so no org role
+reaches the page.
+
+- **Who:** only the user ids listed in `PLATFORM_OWNER_USER_IDS` in `.env`
+  (comma-separated), signed in to the dashboard. API keys and OAuth tokens
+  can't use it. Everyone else gets a 404, org admins included.
+  - The list holds ids, not usernames. An org admin can create a user under
+    any free username, so a mistyped or deleted owner name could be claimed,
+    while a user id is never reused.
+  - To find your id:
+    `SELECT id FROM users WHERE username = '<your login>'`.
+- **Write-only:** the page shows "Saved here, ending in …1234" or "From .env".
+  A key is never sent back to the browser, and the fields empty after saving.
+- **Storage:** the keys go in the `platform_settings` table, encrypted with
+  AES-256-GCM using a key derived from `SECRET_KEY` (HKDF-SHA256). Each value is
+  bound to its setting name.
+  - If `SECRET_KEY` ever changes, saved keys can no longer be read. Billing then
+    falls back to `.env`, and the page asks for the keys again.
+- **Fallback:** `NIUPAY_API_KEY`, `NIUPAY_NOTIFY_SECRET` and `NIUPAY_MODE` in
+  `.env` apply whenever nothing is saved. "Use .env instead" forgets a saved
+  value.
+- **Audit:** every save and removal is logged (`platform.niupay.update` /
+  `platform.niupay.clear`). The log records which fields changed and the mode,
+  never a key.
+- **Test connection:** asks NiuPay for a payment that doesn't exist
+  (`GET api/payments?trackid=khanshoof-connection-test`). "Not found" means
+  NiuPay accepted the key, and 401 means it refused it. Nothing is charged.
+- **Switching to Live** asks for confirmation first.
+- **Files:** new `frontend/platform.html` and `frontend/platform.js`. No
+  dashboard file changed, so nothing in the redesign is touched.
+  - The page uses the dashboard's sign-in (the same session token in this
+    origin's localStorage) and `config.js` for the API address.
+  - It is English only.
+- **To deploy:** the backend (new table, created at startup), the two
+  frontend files, and `PLATFORM_OWNER_USER_IDS` in `.env`. Production's
+  dashboard is built from another branch, so the two files must be added to
+  that build.
+

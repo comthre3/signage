@@ -16,7 +16,7 @@ import uuid
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Header, HTTPException, Request, Response, UploadFile
@@ -30,6 +30,7 @@ from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 
 import billing
+import platform_settings
 from billing import create_knet_request
 import ratelimit
 from db import advisory_lock, init_db, execute, query_all, query_one, transaction, utc_now_iso
@@ -4714,8 +4715,8 @@ def _billing_callback_secret() -> str:
 
 
 def _niupay_notify_secret() -> str:
-    """NiuPay's notification secret: the key its notifications are signed with."""
-    return os.environ.get("NIUPAY_NOTIFY_SECRET", "").strip()
+    """NiuPay's notification secret: saved on /platform.html, else .env."""
+    return billing.notify_secret()
 
 
 def _verify_billing_callback(raw_body: bytes, headers, query_secret: str) -> bool:
@@ -5157,3 +5158,122 @@ def billing_history(user: dict = Depends(require_roles("admin"))) -> list[dict]:
         }
         for r in rows
     ]
+
+
+# ── Platform owner: NiuPay's keys (/platform.html) ──────────────────
+#
+# These keys are the platform's, not any organization's, so no org role
+# reaches them. Only the user ids listed in PLATFORM_OWNER_USER_IDS can, and
+# only from a dashboard session (never with an API key or OAuth token).
+# Everyone else gets the same 404 as an unknown path. The list holds ids, not
+# usernames: an org admin can create a user under any free username, so a
+# mistyped or deleted owner name could be claimed, while a user id is never
+# reused. Keys go in and never come back out (platform_settings.describe).
+
+PLATFORM_NIUPAY_FIELDS = {
+    "api_key":       "niupay_api_key",
+    "notify_secret": "niupay_notify_secret",
+    "mode":          "niupay_mode",
+}
+_PLATFORM_API_KEY_RE = re.compile(r"[\x21-\x7e]{8,256}")
+# README: "a 64-character hex string".
+_PLATFORM_NOTIFY_SECRET_RE = re.compile(r"[0-9a-fA-F]{64}")
+# Made up, so NiuPay answers 404 to a good key and 401 to a bad one.
+PLATFORM_CONNECTION_TEST_TRACKID = "khanshoof-connection-test"
+
+
+def _platform_owner_ids() -> set[int]:
+    raw = os.environ.get("PLATFORM_OWNER_USER_IDS", "")
+    return {int(part) for part in re.split(r"[\s,;]+", raw) if part.isdigit()}
+
+
+def require_platform_owner(user: dict = Depends(get_current_user)) -> dict:
+    if user["id"] not in _platform_owner_ids():
+        raise HTTPException(status_code=404, detail="Not Found")
+    return user
+
+
+class PlatformNiuPayUpdate(BaseModel):
+    api_key:       Optional[str] = Field(None, max_length=512)
+    notify_secret: Optional[str] = Field(None, max_length=512)
+    mode:          Optional[Literal["test", "live"]] = None
+
+
+def _platform_niupay_view() -> dict:
+    mode = platform_settings.describe("niupay_mode")
+    return {
+        "api_key":       platform_settings.describe("niupay_api_key"),
+        "notify_secret": platform_settings.describe("niupay_notify_secret"),
+        "mode": {"value": "live" if billing.mode() == 2 else "test",
+                 "source": mode["source"] or "default"},
+    }
+
+
+@app.get("/platform/niupay")
+def platform_niupay_get(owner: dict = Depends(require_platform_owner)) -> dict:
+    return _platform_niupay_view()
+
+
+@app.put("/platform/niupay")
+def platform_niupay_put(
+    request: Request,
+    payload: PlatformNiuPayUpdate,
+    owner: dict = Depends(require_platform_owner),
+) -> dict:
+    api_key = payload.api_key.strip() if payload.api_key is not None else None
+    notify_secret = payload.notify_secret.strip() if payload.notify_secret is not None else None
+    if api_key is None and notify_secret is None and payload.mode is None:
+        raise http_error(400, "platform.nothing_to_change", "Paste a key or pick a mode.")
+    if api_key is not None and not _PLATFORM_API_KEY_RE.fullmatch(api_key):
+        raise http_error(400, "platform.bad_api_key",
+                         "That doesn't look like a NiuPay API key: 8 to 256 characters, no spaces.")
+    if notify_secret is not None and not _PLATFORM_NOTIFY_SECRET_RE.fullmatch(notify_secret):
+        raise http_error(400, "platform.bad_notify_secret",
+                         "NiuPay's notification secret is 64 characters, each 0-9 or a-f.")
+    changed = []
+    if api_key is not None:
+        platform_settings.put("niupay_api_key", api_key, user_id=owner["id"])
+        changed.append("api_key")
+    if notify_secret is not None:
+        platform_settings.put("niupay_notify_secret", notify_secret, user_id=owner["id"])
+        changed.append("notify_secret")
+    details: dict = {"changed": changed}
+    if payload.mode is not None:
+        platform_settings.put("niupay_mode", "2" if payload.mode == "live" else "1",
+                              user_id=owner["id"])
+        changed.append("mode")
+        details["mode"] = payload.mode
+    audit(request, action="platform.niupay.update", actor=owner, details=details)
+    return _platform_niupay_view()
+
+
+@app.delete("/platform/niupay/{field}")
+def platform_niupay_clear(
+    request: Request,
+    field: str,
+    owner: dict = Depends(require_platform_owner),
+) -> dict:
+    """Forget a saved value, so the .env one applies again."""
+    name = PLATFORM_NIUPAY_FIELDS.get(field)
+    if name is None:
+        raise HTTPException(status_code=404, detail="Not Found")
+    if platform_settings.clear(name):
+        audit(request, action="platform.niupay.clear", actor=owner, details={"field": field})
+    return _platform_niupay_view()
+
+
+@app.post("/platform/niupay/test")
+def platform_niupay_test(owner: dict = Depends(require_platform_owner)) -> dict:
+    """Ask NiuPay about a payment that doesn't exist: read-only, no money moves.
+    "Not found" means NiuPay accepted the key; 401 means it didn't."""
+    if not billing.api_key():
+        return {"ok": False, "result": "no_key", "message": "No API key is set."}
+    try:
+        billing.get_payment(trackid=PLATFORM_CONNECTION_TEST_TRACKID)
+    except billing.NiuPayAuthError:
+        return {"ok": False, "result": "key_rejected",
+                "message": "NiuPay refused this API key."}
+    except billing.NiuPayError as exc:
+        return {"ok": False, "result": "unreachable",
+                "message": f"No answer from NiuPay ({exc}). Try again in a minute."}
+    return {"ok": True, "result": "key_ok", "message": "NiuPay accepted this API key."}
