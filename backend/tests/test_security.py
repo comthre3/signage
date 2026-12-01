@@ -73,28 +73,44 @@ def test_billing_callback_accepts_query_secret(monkeypatch, client: TestClient):
     assert r.json() == {"ok": True}
 
 
-def test_billing_callback_accepts_hmac_signature(monkeypatch, client: TestClient):
-    monkeypatch.setenv("BILLING_WEBHOOK_SECRET", "test_hmac_secret_456")
-    body = json.dumps({"trackid": "pay_unknown", "result": "CAPTURED"}).encode()
-    sig = hmac.new(b"test_hmac_secret_456", body, hashlib.sha256).hexdigest()
-    r = client.post(
-        "/billing/callback/pay_unknown",
-        content=body,
-        headers={"Content-Type": "application/json", "X-Niupay-Signature": sig},
-    )
+def _niupay_signed(body: bytes, secret: str, ts: int | None = None) -> dict:
+    """Headers as NiuPay's README signs a notification."""
+    import base64
+    import time
+    stamp = str(int(time.time()) if ts is None else ts)
+    sig = base64.b64encode(
+        hmac.new(secret.encode(), stamp.encode() + b"." + body, hashlib.sha256).digest()).decode()
+    return {"Content-Type": "application/x-www-form-urlencoded",
+            "X-NiuPay-Timestamp": stamp, "X-NiuPay-Signature": sig}
+
+
+def test_billing_callback_accepts_niupay_signature(monkeypatch, client: TestClient):
+    monkeypatch.setenv("NIUPAY_NOTIFY_SECRET", "ab" * 32)
+    body = b"result=CAPTURED&trackid=pay_unknown&paymentID=1"
+    r = client.post("/billing/callback/pay_unknown", content=body,
+                    headers=_niupay_signed(body, "ab" * 32))
     assert r.status_code == 200
     assert r.json() == {"ok": True}
 
 
-def test_billing_callback_rejects_wrong_hmac(monkeypatch, client: TestClient):
-    monkeypatch.setenv("BILLING_WEBHOOK_SECRET", "test_hmac_secret_456")
+def test_billing_callback_rejects_wrong_niupay_signature(monkeypatch, client: TestClient):
+    monkeypatch.setenv("NIUPAY_NOTIFY_SECRET", "ab" * 32)
+    body = b"result=CAPTURED&trackid=pay_unknown&paymentID=1"
+    r = client.post("/billing/callback/pay_unknown", content=body,
+                    headers=_niupay_signed(body, "cd" * 32))
+    assert r.status_code == 401
+
+
+def test_billing_callback_rejects_the_old_hex_signature(monkeypatch, client: TestClient):
+    """Before NiuPay published its scheme we checked a hex HMAC of the body
+    alone in X-Niupay-Signature; that no longer admits anything."""
+    monkeypatch.setenv("NIUPAY_NOTIFY_SECRET", "ab" * 32)
+    monkeypatch.setenv("BILLING_WEBHOOK_SECRET", "ab" * 32)
     body = json.dumps({"trackid": "pay_unknown", "result": "CAPTURED"}).encode()
-    r = client.post(
-        "/billing/callback/pay_unknown",
-        content=body,
-        headers={"Content-Type": "application/json", "X-Niupay-Signature": "deadbeef" * 8},
-    )
-    assert r.status_code == 404
+    sig = hmac.new(("ab" * 32).encode(), body, hashlib.sha256).hexdigest()
+    r = client.post("/billing/callback/pay_unknown", content=body,
+                    headers={"Content-Type": "application/json", "X-Niupay-Signature": sig})
+    assert r.status_code == 401
 
 
 # ── dev_otp leak guard ────────────────────────────────────────────────
