@@ -4293,6 +4293,50 @@ def add_wall_tv(request: Request, wall_id: int, payload: WallTvAdd,
     return out
 
 
+def _refit_boxes_to_screens(wall_id: int, canvas_w: int, canvas_h: int) -> list[tuple[int, int]]:
+    """Reshape each box whose TV has reported its screen to that screen on the
+    wall's new canvas, and return the (row, col) of the boxes that changed.
+
+    A box is a fraction of the canvas, so when the canvas changes shape every
+    box changes pixel shape with it, and the TV would show the picture
+    stretched (a third of 3840x720 is 1280x720; of 1920x1080, 640x1080). As at
+    placement (R8), the box keeps its width and centre and takes the screen's
+    shape. A box the fit would make invalid, or one that was not valid to
+    begin with, is left as it is, as the TV's screen report does. TVs that
+    never reported keep their fractions: there is no shape to fit them to.
+
+    Precondition: inside transaction(), with the wall row locked. The caller
+    publishes the returned cells' geometry once it has committed (R5).
+    """
+    changed = []
+    cells = query_all(
+        "SELECT id, row_index, col_index, place_x, place_y, place_w, place_h, "
+        "screen_w_px, screen_h_px FROM wall_cells WHERE wall_id = ? "
+        "AND screen_w_px IS NOT NULL AND screen_h_px IS NOT NULL",
+        (wall_id,),
+    )
+    for cell in cells:
+        if None in (cell["place_x"], cell["place_y"], cell["place_w"], cell["place_h"]):
+            continue
+        box = {"x": float(cell["place_x"]), "y": float(cell["place_y"]),
+               "w": float(cell["place_w"]), "h": float(cell["place_h"])}
+        if not wall_layout.validate_box(box):
+            continue
+        fitted = wall_layout.fit_box_to_screen(box, cell["screen_w_px"], cell["screen_h_px"],
+                                               canvas_w, canvas_h)
+        if not wall_layout.validate_box(fitted):
+            continue
+        if all(math.isclose(fitted[k], box[k], abs_tol=1e-6) for k in ("x", "y", "w", "h")):
+            continue                       # already in the screen's shape
+        execute(
+            "UPDATE wall_cells SET place_x = ?, place_y = ?, place_w = ?, place_h = ? "
+            "WHERE id = ?",
+            (fitted["x"], fitted["y"], fitted["w"], fitted["h"], cell["id"]),
+        )
+        changed.append((cell["row_index"], cell["col_index"]))
+    return changed
+
+
 def _refresh_free_walls_for_media(media_id: int) -> None:
     """Size the free walls that play this media to the file they now play.
 
@@ -4300,9 +4344,14 @@ def _refresh_free_walls_for_media(media_id: int) -> None:
     before that, so the canvas came from the upload's probe (5760x1080, say),
     while the transcoded file is capped at 3840 px (3840x720). The item's
     length likewise came from the original. Boxes are fractions of the canvas,
-    so they keep their place. Grid walls are not touched. Best effort: a
-    failure is logged and never undoes the finished transcode.
+    so they keep their place, except that a TV which reported its screen has
+    its box refit to that screen when the canvas changed shape, and is sent it
+    after the commit. Grid walls are not touched. Best effort: a failure is
+    logged and never undoes the finished transcode.
     """
+    import walls as walls_mod
+
+    refit: list[tuple[int, int, int]] = []
     try:
         media = query_one("SELECT * FROM media WHERE id = ?", (media_id,))
         if not media:
@@ -4316,13 +4365,18 @@ def _refresh_free_walls_for_media(media_id: int) -> None:
             if media.get("width_px") and media.get("height_px"):
                 canvas_w, canvas_h = wall_layout.canvas_size_for(media["width_px"],
                                                                  media["height_px"])
-                execute(
+                sized = query_all(
                     "UPDATE walls SET canvas_width_px = ?, canvas_height_px = ?, updated_at = ? "
                     "WHERE layout = 'free' AND EXISTS ("
                     "SELECT 1 FROM playlist_items pi "
-                    "WHERE pi.playlist_id = walls.spanned_playlist_id AND pi.media_id = ?)",
+                    "WHERE pi.playlist_id = walls.spanned_playlist_id AND pi.media_id = ?) "
+                    "RETURNING id",
                     (canvas_w, canvas_h, utc_now_iso(), media_id),
                 )
+                # Each wall's row is locked by its UPDATE above.
+                for wall in sized:
+                    refit += [(wall["id"], row, col) for row, col
+                              in _refit_boxes_to_screens(wall["id"], canvas_w, canvas_h)]
             execute(
                 "UPDATE playlist_items SET duration_seconds = ? "
                 "WHERE media_id = ? AND playlist_id IN ("
@@ -4331,6 +4385,9 @@ def _refresh_free_walls_for_media(media_id: int) -> None:
             )
     except Exception:
         logger.exception("free_wall_refresh_failed media_id=%s", media_id)
+        return
+    for wall_id, row, col in refit:        # committed: the TVs re-read their boxes (R5)
+        walls_mod.publish_geometry(wall_id, row, col)
 
 
 class WallPlacement(BaseModel):
@@ -4426,12 +4483,18 @@ def put_wall_video(request: Request, wall_id: int, payload: WallVideoUpdate,
                    _sub: dict = Depends(require_active_subscription)) -> dict:
     """Swap a free wall's video.
 
-    The canvas takes the new media's size, and the boxes keep their fractions,
-    so each TV shows the same part of the new picture. The tick loop's config
-    check re-sends hello when the size changed. The item is deleted and
-    re-inserted rather than updated: its new id makes the TVs switch at their
-    next tick even when the new video has the old one's size and length (D8).
+    The canvas takes the new media's size. A TV that has not reported its
+    screen keeps its box's fractions, so it shows the same part of the new
+    picture. A TV that has reported its screen has its box refit to that
+    screen on the new canvas (R8: same width and centre), since fractions of a
+    canvas of another shape would stretch its picture, and is sent the new
+    box once the swap has committed (R5). The tick loop's config check
+    re-sends hello when the size changed. The item is deleted and re-inserted
+    rather than updated: its new id makes the TVs switch at their next tick
+    even when the new video has the old one's size and length (D8).
     """
+    import walls as walls_mod
+
     oid = org_id(user)
     _free_wall_or_404(wall_id, oid)
     _free_wall_media_or_raise(payload.media_id, oid)    # refuse early, before any lock
@@ -4474,6 +4537,9 @@ def put_wall_video(request: Request, wall_id: int, payload: WallVideoUpdate,
             "spanned_playlist_id = ?, updated_at = ? WHERE id = ?",
             (canvas_w, canvas_h, playlist_id, stamp, wall_id),
         )
+        refit = _refit_boxes_to_screens(wall_id, canvas_w, canvas_h)
+    for row, col in refit:                 # committed: the TVs re-read their boxes (R5)
+        walls_mod.publish_geometry(wall_id, row, col)
     audit(request, action="wall.video", actor=user,
           target_type="wall", target_id=wall_id,
           details={"media_id": media["id"]})

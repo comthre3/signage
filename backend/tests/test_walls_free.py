@@ -554,6 +554,33 @@ def test_transcode_refresh_writes_both_updates_in_one_transaction(client, monkey
     assert row["canvas_width_px"] == 5760         # the canvas write rolled back with it
 
 
+def test_transcode_refresh_refits_reported_tvs_when_the_shape_changes(client, monkeypatch):
+    """D3 with F1: the transcoded file has another shape than the upload's
+    probe (5760x1080 stored, 3840x1080 out). A TV that reported its screen gets
+    its box refit to that shape on the new canvas and is sent it after the
+    commit; a TV that never reported keeps its fractions."""
+    oid, h = _org()
+    wall = _thirds_wall(client, h, oid, 5760, 1080, reported=(0, 2))
+    mid = wall["video"]["media_id"]
+    execute("UPDATE media SET width_px = 3840, height_px = 1080 WHERE id = ?", (mid,))
+    seen = []
+    monkeypatch.setattr(walls_mod, "publish_geometry",
+                        lambda wall_id, row, col: seen.append(
+                            ((wall_id, row, col), _committed_cell(wall_id, row, col))))
+
+    main._refresh_free_walls_for_media(mid)
+
+    cells = _cells(wall["id"])
+    for col in (0, 2):
+        _assert_in_screen_shape_on_canvas(_box(cells[col]), 3840, 1080)
+        assert _box(cells[col]) == pytest.approx(
+            {"x": col / 3, "y": 1 / 6, "w": 1 / 3, "h": 2 / 3}, abs=1e-6)
+    assert _box(cells[1]) == pytest.approx({"x": 1 / 3, "y": 0, "w": 1 / 3, "h": 1}, abs=1e-6)
+    assert sorted(key for key, _ in seen) == [(wall["id"], 0, 0), (wall["id"], 0, 2)]
+    for (_wall_id, _row, col), committed in seen:
+        assert _box(committed) == _box(cells[col])
+
+
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs ffmpeg (in the backend image)")
 def test_transcode_video_refreshes_free_walls_playing_it(client, tmp_path):
     oid, h = _org()
@@ -842,6 +869,73 @@ def test_video_swap_replaces_the_item_and_follows_the_new_size(client):
     assert (item["media_id"], item["duration_seconds"], item["fit_mode"]) == (new_mid, 13, "fit")
     # Boxes are fractions of the canvas, so each TV keeps its part of the picture.
     assert _box(body["cells"][0]) == _box(wall["cells"][0])
+
+
+def _thirds_wall(client, headers, oid, width, height, reported=(0, 1, 2)):
+    """A free wall of three TVs whose boxes are the thirds (i/3, 0, 1/3, 1) of
+    a ``width`` x ``height`` video. The TVs in ``reported`` have reported a
+    1920x1080 screen."""
+    wall = _free_wall(client, headers, oid, width=width, height=height)
+    for _ in range(2):
+        assert _add_tv(client, headers, wall["id"]).status_code == 201
+    for col in range(3):
+        execute("UPDATE wall_cells SET place_x = ?, place_y = 0, place_w = ?, place_h = 1 "
+                "WHERE wall_id = ? AND col_index = ?", (col / 3, 1 / 3, wall["id"], col))
+    for col in reported:
+        execute("UPDATE wall_cells SET screen_w_px = 1920, screen_h_px = 1080 "
+                "WHERE wall_id = ? AND col_index = ?", (wall["id"], col))
+    return wall
+
+
+def _assert_in_screen_shape_on_canvas(box, canvas_w, canvas_h):
+    assert (box["w"] * canvas_w) / (box["h"] * canvas_h) == pytest.approx(16 / 9, rel=1e-4)
+    # place_* are 4-byte floats: 2/3 + 1/3 can come back a hair over 1.
+    assert box["x"] >= -1e-6 and box["x"] + box["w"] <= 1 + 1e-6
+    assert box["y"] >= -1e-6 and box["y"] + box["h"] <= 1 + 1e-6
+
+
+def test_video_swap_refits_each_reported_tvs_box_to_its_screen(client, monkeypatch):
+    """F1: a 3840x720 panorama on three 1920x1080 TVs is swapped for a
+    1920x1080 video. Kept as fractions, each box would be 640x1080 px and every
+    TV would show the picture stretched 3x sideways. Each box is refit to its
+    TV's shape (same width and centre), and each TV is sent it once the swap
+    has committed (R5)."""
+    oid, h = _org()
+    wall = _thirds_wall(client, h, oid, 3840, 720)
+    seen = []
+    monkeypatch.setattr(walls_mod, "publish_geometry",
+                        lambda wall_id, row, col: seen.append(
+                            ((wall_id, row, col), _committed_cell(wall_id, row, col))))
+    new_mid = _media(oid, width=1920, height=1080)
+    res = client.put(f"/walls/{wall['id']}/video", json={"media_id": new_mid}, headers=h)
+    assert res.status_code == 200, res.text
+    body = res.json()
+    for col, cell in enumerate(_cells(wall["id"])):
+        box = _box(cell)
+        _assert_in_screen_shape_on_canvas(box, 1920, 1080)
+        assert box == pytest.approx({"x": col / 3, "y": 1 / 3, "w": 1 / 3, "h": 1 / 3},
+                                    abs=1e-6)
+        assert _box(body["cells"][col]) == box
+    assert sorted(key for key, _ in seen) == [(wall["id"], 0, col) for col in range(3)]
+    for (_wall_id, _row, col), committed in seen:
+        assert _box(committed) == _box(_cells(wall["id"])[col])
+        assert committed["highlight_until_ms"] is None
+
+
+def test_video_swap_keeps_the_fractions_of_tvs_that_never_reported(client, published):
+    """A TV that has not reported its screen has no shape to refit to: its box
+    keeps its fractions, and only the refit TV is sent a new box."""
+    oid, h = _org()
+    wall = _thirds_wall(client, h, oid, 3840, 720, reported=(1,))
+    new_mid = _media(oid, width=1920, height=1080)
+    res = client.put(f"/walls/{wall['id']}/video", json={"media_id": new_mid}, headers=h)
+    assert res.status_code == 200, res.text
+    cells = _cells(wall["id"])
+    for col in (0, 2):
+        assert _box(cells[col]) == pytest.approx({"x": col / 3, "y": 0, "w": 1 / 3, "h": 1},
+                                                 abs=1e-6)
+    _assert_in_screen_shape_on_canvas(_box(cells[1]), 1920, 1080)
+    assert published == [(wall["id"], 0, 1)]
 
 
 def test_video_swap_refuses_foreign_media_pdfs_other_orgs_and_grid_walls(client):
