@@ -75,3 +75,21 @@ def test_me_response_includes_org_locale(client, signed_up_org):
     body = r.json()
     assert "organization" in body
     assert body["organization"]["locale"] == "en"
+
+
+def test_organization_objects_carry_the_upload_limit(client, signed_up_org, unique_business):
+    """The dashboard reads max_upload_mb from every organization object it stores."""
+    import main
+    expected = max(main.MAX_UPLOAD_MB, 1)
+    headers = {"Authorization": f"Bearer {signed_up_org['token']}"}
+
+    assert signed_up_org["org"]["max_upload_mb"] == expected
+    login = client.post(
+        "/auth/login",
+        json={"username": unique_business["email"], "password": unique_business["password"]},
+    )
+    assert login.json()["organization"]["max_upload_mb"] == expected
+    assert client.get("/auth/me", headers=headers).json()["organization"]["max_upload_mb"] == expected
+    assert client.get("/organization", headers=headers).json()["max_upload_mb"] == expected
+    patched = client.patch("/organizations/me", json={"locale": "en"}, headers=headers)
+    assert patched.json()["max_upload_mb"] == expected

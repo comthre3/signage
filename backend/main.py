@@ -1613,6 +1613,7 @@ def signup_complete(payload: SignupCompleteRequest) -> dict:
             "subscription_status": "trialing",
             "trial_ends_at": trial_ends_at,
             "locale": "en",
+            "max_upload_mb": max(MAX_UPLOAD_MB, 1),
             # Phase 2.5f derived fields:
             "state": sub_state["state"],
             "can_write": sub_state["can_write"],
@@ -1639,6 +1640,7 @@ def get_organization(
     org["can_write"] = sub_state["can_write"]
     org["days_remaining"] = sub_state["days_remaining"]
     org["expires_at"] = sub_state["expires_at"]
+    org["max_upload_mb"] = max(MAX_UPLOAD_MB, 1)
     return org
 
 
@@ -1659,6 +1661,7 @@ def patch_organization_me(
         (payload.locale, org_id(user)),
     )
     org = query_one("SELECT * FROM organizations WHERE id = ?", (org_id(user),))
+    org["max_upload_mb"] = max(MAX_UPLOAD_MB, 1)
     return org
 
 
@@ -1762,6 +1765,7 @@ def login(request: Request, payload: LoginRequest) -> dict:
             "subscription_status": org["subscription_status"],
             "trial_ends_at": org["trial_ends_at"],
             "locale": org["locale"],
+            "max_upload_mb": max(MAX_UPLOAD_MB, 1),
             # Phase 2.5f derived fields:
             "state": sub_state["state"],
             "can_write": sub_state["can_write"],
@@ -1815,6 +1819,7 @@ def me(user: dict = Depends(get_current_user)) -> dict:
             "trial_ends_at": org["trial_ends_at"],
             "paid_through_at": org["paid_through_at"],
             "locale": org["locale"],
+            "max_upload_mb": max(MAX_UPLOAD_MB, 1),
         },
     }
 
