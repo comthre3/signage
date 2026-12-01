@@ -161,7 +161,12 @@ SAMPLE_JS = """() => {
   if (!v) return null;
   return {t: v.currentTime, at: performance.timeOrigin + performance.now(),
           ok: !v.paused && !v.seeking && !v.ended && v.readyState >= 3,
-          rate: v.playbackRate, dur: v.duration};
+          rate: v.playbackRate, dur: v.duration,
+          // Diagnostics only: how far this TV is from where the player's own
+          // drift corrector wants it (the player's globals), and dropped frames.
+          lag: (typeof wallLastFrame !== 'undefined' && wallLastFrame && typeof effectiveNowMs === 'function')
+            ? v.currentTime - (effectiveNowMs() - wallLastFrame.started_at_ms) / 1000 : null,
+          dropped: v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality().droppedVideoFrames : null};
 }"""
 # This page's Date.now() against the real clock: the shift SKEW_JS applied.
 SKEW_READ_JS = "() => Date.now() - (performance.timeOrigin + performance.now())"
@@ -332,9 +337,14 @@ def matrix_close(got, want):
         abs(g - w) <= (0.002 if i < 4 else 1.0) for i, (g, w) in enumerate(zip(got, want)))
 
 
+SYNC_TRACE = []   # per usable sample, in time order: [(adj_ms - first TV's, lag_ms, dropped) per TV]
+
+
 def sample_sync_spread_ms(pages, samples=12, gap_ms=250, max_rounds=100, settle_s=6.0, end_s=1.0):
     """Median spread, in ms, of the pages' video.currentTime at one instant;
-    returns (median, the spreads sorted).
+    returns (median, the spreads sorted). The spreads come back sorted, so
+    their order says nothing about time: SYNC_TRACE keeps the samples in
+    time order, per TV, for the failure message.
 
     Each round reads every page once, a few ms apart, and moves each reading
     back to the first page's instant along its own playback rate. The
@@ -358,6 +368,8 @@ def sample_sync_spread_ms(pages, samples=12, gap_ms=250, max_rounds=100, settle_
             dur = s[0]["dur"] or 20.0
             if all(settle_s <= t <= dur - end_s for t in adj):
                 spreads.append((max(adj) - min(adj)) * 1000.0)
+                SYNC_TRACE.append([(round((a - adj[0]) * 1000), None if x["lag"] is None else round(x["lag"] * 1000),
+                                    x["dropped"]) for a, x in zip(adj, s)])
         pages[0].wait_for_timeout(gap_ms)
     assert len(spreads) >= samples, f"only {len(spreads)} usable sync samples in {max_rounds} rounds"
     spreads.sort()
@@ -478,9 +490,16 @@ def check_sync(tvs, t_all_playing, step):
     if rest_s > 0:
         tvs[0]["page"].wait_for_timeout(int(rest_s * 1000))
     median_ms, spreads = sample_sync_spread_ms([tv["page"] for tv in tvs])
-    assert median_ms < 100, f"currentTime spread: median {median_ms:.0f} ms of {spreads}"
+    assert median_ms < 100, (
+        f"currentTime spread: median {median_ms:.0f} ms of {spreads} (sorted). In time order, per sample, "
+        f"per TV (offset from TV 1 ms, lag behind the player's own expected time ms, dropped frames): "
+        f"{SYNC_TRACE[-len(spreads):]}; load average {os.getloadavg()}")
     print(f"{step} sync: median spread {median_ms:.0f} ms over {len(spreads)} samples "
           f"(max {spreads[-1]:.0f} ms); TV clocks shifted -3000 / 0 / +2000 ms")
+    lags = [abs(t[1]) for row in SYNC_TRACE[-len(spreads):] for t in row if t[1] is not None]
+    print(f"{step} sync trace: worst lag behind the player's expected time {max(lags, default=0)} ms; "
+          f"dropped frames per TV at the last sample {[t[2] for t in SYNC_TRACE[-1]]}; "
+          f"load average {os.getloadavg()[0]:.1f}")
     return median_ms, spreads
 
 
