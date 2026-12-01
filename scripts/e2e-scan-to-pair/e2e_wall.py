@@ -90,6 +90,7 @@ import os
 import re
 import sys
 import time
+import traceback
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
@@ -107,7 +108,15 @@ PHONE = os.environ.get("E2E_PHONE", "0") == "1"
 # The rate-limit pass (rate_pass) instead of the checks; run.sh turns the API's
 # limits on for it. How long the 8 unpaired TVs sit on their QR codes first.
 RATE_PASS = os.environ.get("E2E_RATE_PASS", "0") == "1"
-RATE_IDLE_S = int(os.environ.get("E2E_RATE_IDLE_S", "130"))
+RATE_IDLE_S = 130
+if RATE_PASS:   # parsed only here: a bad value must not break the other --wall modes
+    try:
+        RATE_IDLE_S = int(os.environ.get("E2E_RATE_IDLE_S", "130"))
+    except ValueError:
+        raise SystemExit(f"E2E_RATE_IDLE_S={os.environ.get('E2E_RATE_IDLE_S')!r} is not an integer")
+    if RATE_IDLE_S < 120:
+        raise SystemExit(f"E2E_RATE_IDLE_S={RATE_IDLE_S} is too short: the pass needs at least "
+                         "120 s so the pairing codes (2 min) expire and refresh while idle")
 RATE_TVS = 8
 OUT = os.environ.get("E2E_OUT", "/w/shots")
 USER = os.environ.get("E2E_USER", "demo")
@@ -1350,7 +1359,7 @@ def rate_pass(browser, auth, device):
                 phone_next_tv(ph, tvs[i], tvs[:i], auth, wall_id, opt, timings)
             print(f"RATE. the phone paired TVs 1-3 into wall {wall_id}")
         except Exception as e:   # reported with the 429 counts below
-            problems.append(f"the phone could not pair TVs 1-3: {str(e)[:600]}")
+            problems.append(f"the phone could not pair TVs 1-3: {traceback.format_exc()[-1500:]}")
             try:
                 ph.screenshot(path=f"{OUT}/wall-phone-fail-rate-phone.png")
             except Exception:
@@ -1384,6 +1393,43 @@ def rate_pass(browser, auth, device):
         timings["rate_tvs_showing_code"] = shown
         assert not errors, f"the phone logged page errors or CSP refusals: {errors}"
         assert not problems, "rate pass: " + "; ".join(problems)
+
+        # Nothing reached production.
+        for tv in tvs:
+            stray = [u for u in tv["ws"] if not u.startswith(f"{WS_PREFIX}{wall_id}/ws?")]
+            assert not stray, (tv["n"], stray)
+        assert not BLOCKED, \
+            f"pages asked for khanshoof.com or production's loopback ports (refused): {BLOCKED}"
+        print(f"RATE. {sum(len(tv['ws']) for tv in tvs)} TV sockets, all to {WS_PREFIX}{wall_id}/ws; "
+              "no request to khanshoof.com or production's loopback ports")
+
+        # The limiter is really on: this script (same loopback peer as the pages, so
+        # the same client_ip key; no CF-Connecting-IP or X-Forwarded-For is sent by
+        # either) asks for codes until the 30/min limit refuses one.
+        got429 = None
+        for i in range(1, 41):
+            req = urllib.request.Request(API + "/screens/request_code", data=b"{}", method="POST",
+                                         headers={"Content-Type": "application/json"})
+            try:
+                urllib.request.urlopen(req, timeout=30).read()
+            except urllib.error.HTTPError as e:
+                if e.code == 429:
+                    got429 = i
+                    break
+                raise AssertionError(f"POST /screens/request_code -> {e.code}: {e.read()[:300]!r}") from None
+        assert got429, "limiter check: 40 POST /screens/request_code from one IP and none got a 429, " \
+                       "so the 0 x 429 above proves nothing (is RATE_LIMITS_ENABLED on?)"
+        print(f"RATE. limiter is on: this script's request {got429} to POST /screens/request_code "
+              "got 429 (limit 30/min per IP)")
+        timings["rate_limiter_429_on_request"] = got429
+    except Exception:
+        for tv in tvs:
+            try:
+                tv["page"].screenshot(path=f"{OUT}/wall-phone-fail-rate-tv{tv['n']}.png")
+            except Exception:
+                pass
+        print(traceback.format_exc())
+        raise
     finally:
         for ctx in contexts:
             ctx.close()
