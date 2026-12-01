@@ -7,6 +7,8 @@
 #
 #   scripts/e2e-scan-to-pair/run.sh            screenshots in scripts/e2e-scan-to-pair/shots/
 #   scripts/e2e-scan-to-pair/run.sh --wall     three TVs on a video wall (e2e_wall.py; see run_wall)
+#   FRONTEND_DIR=<dashboard>/frontend scripts/e2e-scan-to-pair/run.sh --wall
+#                                              ... then another wall, set up from a phone
 #
 # Needs Docker and the signage_renderer image (Playwright). Containers are named
 # e2e-pair-* (e2e-wall-* with --wall) and removed by name when the script ends.
@@ -30,16 +32,54 @@ repo="$(cd "$here/../.." && pwd)"
 # from the pair run's, so the two can run side by side.
 #
 #   PLAYER_DIR         player to build (default: this tree's player/)
+#   FRONTEND_DIR       dashboard to build (unset: no phone part). With it, e2e-wall-app
+#                      serves that dashboard on 127.0.0.1:13023 (API_BASE_URL the local
+#                      API, PLAYER_BASE_URL the local player) and e2e_wall.py also sets
+#                      up a wall from a phone (E2E_PHONE=1). It must have the phone's
+#                      wall setup: the local, unpushed merge of this branch with
+#                      feature/phone-wall-setup-dashboard, never this tree's frontend/
+#                      (the dashboard from before the redesign).
+#   E2E_RATE_PASS=1    (with FRONTEND_DIR) the rate-limit pass instead of the checks: the API
+#                      runs with RATE_LIMITS_ENABLED=true, 8 unpaired TVs sit on their QR codes
+#                      from the one loopback IP for E2E_RATE_IDLE_S (default 130) seconds, then
+#                      the phone pairs three of them into a wall. e2e_wall.py counts every 429
+#                      by endpoint (and this script prints the API's own 429 log lines).
 #   E2E_WALL_REPLACE=1 remove leftover e2e-wall-* containers (only your own killed run's)
-wall_containers=(e2e-wall-api e2e-wall-db e2e-wall-redis e2e-wall-player e2e-wall-ffmpeg)
+wall_containers=(e2e-wall-api e2e-wall-db e2e-wall-redis e2e-wall-player e2e-wall-app e2e-wall-ffmpeg)
 
 cleanup_wall() {
   docker rm -f "${wall_containers[@]}" > /dev/null 2>&1 || true
   docker network rm e2e-wall-net > /dev/null 2>&1 || true
 }
 
+# The API's own count of the requests it refused (the rate-limit pass).
+rate_429_log() {
+  echo "API log, requests answered 429 (count, method, path):"
+  docker logs e2e-wall-api 2>&1 | grep -E '" 429 ' \
+    | sed -E 's/.*"([A-Z]+) ([^ ?]*)[^"]*" 429.*/\1 \2/; s#/poll/[A-Z2-9]+#/poll/{code}#; s#/walls/[0-9]+#/walls/{id}#' \
+    | sort | uniq -c || true
+  echo "(end of 429 log)"
+}
+
 run_wall() {
   local player_dir="${PLAYER_DIR:-$repo/player}"
+  local frontend_dir="${FRONTEND_DIR:-}" phone=0
+  if [[ -n "$frontend_dir" ]]; then
+    if [[ ! -f "$frontend_dir/Dockerfile" ]]; then
+      echo "FRONTEND_DIR=$frontend_dir has no Dockerfile: point it at a dashboard's frontend/." >&2
+      exit 1
+    fi
+    frontend_dir="$(cd "$frontend_dir" && pwd)"
+    phone=1
+  fi
+  local rate=0 rate_limits=false
+  if [[ "${E2E_RATE_PASS:-0}" == 1 ]]; then
+    if (( ! phone )); then
+      echo "E2E_RATE_PASS=1 needs FRONTEND_DIR (the phone pairs TVs in that pass)." >&2
+      exit 1
+    fi
+    rate=1 rate_limits=true
+  fi
   # Another session's wall run uses these names and ports, and its containers
   # come up over minutes: db and redis first, the API only after the image
   # builds and the test video. Removing any of them would break that run
@@ -71,6 +111,10 @@ run_wall() {
   echo "Building signage_backend:e2e and signage_player:e2e-wall…"
   docker build -q -t signage_backend:e2e "$repo/backend" > /dev/null
   docker build -q -t signage_player:e2e-wall "$player_dir" > /dev/null
+  if (( phone )); then
+    echo "Building signage_frontend:e2e-wall from $frontend_dir…"
+    docker build -q -t signage_frontend:e2e-wall "$frontend_dir" > /dev/null
+  fi
 
   # The 20 s 5760x1080 test video: red, green and blue thirds with digits
   # 1, 2, 3 and a white bar sweeping across. Made once (shots/ is gitignored),
@@ -100,22 +144,37 @@ run_wall() {
     -e ALLOWED_ORIGINS=https://app.khanshoof.com,https://play.khanshoof.com,http://127.0.0.1:13022,http://127.0.0.1:13023 \
     -e APP_URL=https://app.khanshoof.com -e API_BASE_URL=http://127.0.0.1:18020 \
     -e PLAYER_BASE_URL=http://127.0.0.1:13022 -e UPLOAD_DIR=/app/uploads -e DATA_DIR=/app/data \
-    -e RATE_LIMITS_ENABLED=false -e WEB_CONCURRENCY=4 signage_backend:e2e > /dev/null
+    -e RATE_LIMITS_ENABLED="$rate_limits" -e WEB_CONCURRENCY=4 signage_backend:e2e > /dev/null
   # APP_URL stays production's dashboard: the TV's QR still reads
   # https://app.khanshoof.com/pair?code=..., which the test only decodes.
   docker run -d --name e2e-wall-player -p 127.0.0.1:13022:80 -e PLAYER_VERSION=e2e-wall \
     -e API_BASE_URL=http://127.0.0.1:18020 -e APP_URL=https://app.khanshoof.com \
     signage_player:e2e-wall > /dev/null
+  # The phone's dashboard, in loopback mode too: its CSP comes from
+  # API_BASE_URL, and the video upload goes straight to the local API.
+  # Through Playwright's routing (route.fetch) the upload would arrive empty.
+  if (( phone )); then
+    docker run -d --name e2e-wall-app -p 127.0.0.1:13023:80 -e API_BASE_URL=http://127.0.0.1:18020 \
+      -e PLAYER_BASE_URL=http://127.0.0.1:13022 -e WALLS_PHASE2_ENABLED=true \
+      signage_frontend:e2e-wall > /dev/null
+  fi
 
   local up=0
   for _ in $(seq 1 90); do
     if curl -fsS http://127.0.0.1:18020/health > /dev/null 2>&1 \
-        && curl -fsS -o /dev/null http://127.0.0.1:13022/ > /dev/null 2>&1; then up=1; break; fi
+        && curl -fsS -o /dev/null http://127.0.0.1:13022/ > /dev/null 2>&1 \
+        && { (( ! phone )) || curl -fsS -o /dev/null http://127.0.0.1:13023/ > /dev/null 2>&1; }; then
+      up=1; break
+    fi
     sleep 1
   done
   if [[ "$up" != 1 ]]; then
     echo "The wall stack never came up. e2e-wall-api, last 80 log lines:" >&2
     docker logs --tail 80 e2e-wall-api >&2 || true
+    if (( phone )); then
+      echo "e2e-wall-app, last 20 log lines:" >&2
+      docker logs --tail 20 e2e-wall-app >&2 || true
+    fi
     exit 1
   fi
 
@@ -125,14 +184,25 @@ run_wall() {
       install -q --target /w/.pylib zxing-cpp==2.3.0 pillow==11.3.0
   fi
 
-  echo "Three TVs on a video wall…"
+  if (( rate )); then
+    echo "Rate-limit pass: 8 TVs on one IP with RATE_LIMITS_ENABLED=true, then three paired from a phone…"
+  elif (( phone )); then
+    echo "Three TVs on a video wall, through the API; then three more from a phone…"
+  else
+    echo "Three TVs on a video wall…"
+  fi
   if ! docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp --network host -v "$here":/w -w /w \
       -e E2E_API=http://127.0.0.1:18020 -e E2E_PLAY_LAN=http://127.0.0.1:13022 \
+      -e E2E_APP_LAN=http://127.0.0.1:13023 -e E2E_PHONE="$phone" \
+      -e E2E_RATE_PASS="$rate" -e E2E_RATE_IDLE_S="${E2E_RATE_IDLE_S:-130}" \
       --entrypoint python signage_renderer:latest -I e2e_wall.py; then
     echo "e2e_wall.py failed. e2e-wall-api, last 80 log lines:" >&2
     docker logs --tail 80 e2e-wall-api >&2 || true
+    (( rate )) && rate_429_log
     exit 1
   fi
+  (( rate )) && rate_429_log
+  return 0
 }
 
 if [[ "${1:-}" == "--wall" ]]; then
