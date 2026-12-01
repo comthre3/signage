@@ -257,6 +257,24 @@ def test_create_at_the_plan_limit_is_402_and_leaves_nothing(client):
     assert _create(client, h, mid, code).status_code == 201
 
 
+@pytest.mark.parametrize("locale, wall_name, labels", [
+    ("en", "Lobby", ["TV 1", "TV 2"]),
+    ("ar", "جدار شاشات", ["شاشة 1", "شاشة 2"]),
+])
+def test_wall_screens_are_named_in_the_organizations_language(client, locale, wall_name,
+                                                              labels):
+    """POST /walls/free and POST /walls/{id}/tvs name each new screen
+    "<wall> · <TV label>", the label in the organization's locale, as the
+    phone editor and the TV's outline say it."""
+    oid, h = _org()
+    execute("UPDATE organizations SET locale = ? WHERE id = ?", (locale, oid))
+    wall = _free_wall(client, h, oid, name=wall_name)
+    assert _add_tv(client, h, wall["id"]).status_code == 201
+    names = [query_one("SELECT name FROM screens WHERE id = ?", (c["screen_id"],))["name"]
+             for c in _cells(wall["id"])]
+    assert names == [f"{wall_name} · {label}" for label in labels]
+
+
 # ---- POST /walls/{id}/tvs ----
 
 

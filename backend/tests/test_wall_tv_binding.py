@@ -133,7 +133,7 @@ def test_attaching_the_screen_lets_the_tvs_poll_collect_its_token(client):
 def test_lock_org_returns_the_limit_row():
     oid, _headers = _org(screen_limit=7)
     with transaction():
-        assert main._lock_org(oid) == {"id": oid, "screen_limit": 7}
+        assert main._lock_org(oid) == {"id": oid, "screen_limit": 7, "locale": "en"}
         assert main._lock_org(-1) is None
 
 

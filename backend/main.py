@@ -3871,15 +3871,23 @@ def _take_tv_code(row_id: int, now: datetime) -> None:
 
 
 def _lock_org(oid: int) -> dict | None:
-    """Lock the organization row for the plan's screen-limit check.
+    """Lock the organization row for the plan's screen-limit check. Its locale
+    names a wall's new screens (_wall_screen_name).
 
     Take it before any INSERT in the transaction: an INSERT that references
     the organization takes a KEY SHARE lock on its row, and two requests that
     each hold one and then ask for FOR UPDATE deadlock.
     """
     return query_one(
-        "SELECT id, screen_limit FROM organizations WHERE id = ? FOR UPDATE", (oid,)
+        "SELECT id, screen_limit, locale FROM organizations WHERE id = ? FOR UPDATE", (oid,)
     )
+
+
+def _wall_screen_name(wall: dict, org: dict | None, number: int) -> str:
+    """A wall TV's new screen name: "<wall> · TV 2", or "<wall> · شاشة 2" for an
+    organization whose locale is Arabic, as the phone and the TV's outline say it."""
+    label = f"شاشة {number}" if org and org.get("locale") == "ar" else f"TV {number}"
+    return f"{wall['name']} · {label}"
 
 
 def _bind_screen_to_cell(wall: dict, cell: dict, org: dict | None, now: datetime,
@@ -4212,7 +4220,7 @@ def create_free_wall(request: Request, payload: FreeWallCreate,
         wall = query_one("SELECT * FROM walls WHERE id = ?", (wall_id,))
         cell = query_one("SELECT * FROM wall_cells WHERE id = ?", (cell_id,))
         screen_id, _token = _bind_screen_to_cell(wall, cell, org, now,
-                                                 f"{wall['name']} · TV 1")
+                                                 _wall_screen_name(wall, org, 1))
         _attach_tv_code(code_row["id"], screen_id)
     audit(request, action="wall.create", actor=user,
           target_type="wall", target_id=wall_id,
@@ -4283,7 +4291,7 @@ def add_wall_tv(request: Request, wall_id: int, payload: WallTvAdd,
                 (cols, stamp, wall_id))
         cell = query_one("SELECT * FROM wall_cells WHERE id = ?", (cell_id,))
         screen_id, _token = _bind_screen_to_cell(wall, cell, org, now,
-                                                 f"{wall['name']} · TV {index + 1}")
+                                                 _wall_screen_name(wall, org, index + 1))
         _attach_tv_code(code_row["id"], screen_id)
     audit(request, action="wall.tv_add", actor=user,
           target_type="wall", target_id=wall_id,
