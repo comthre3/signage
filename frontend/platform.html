@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Payment keys · Khanshoof platform</title>
+  <!-- Owner-only page: NiuPay's API key, notification secret and mode.
+       The API answers 404 to anyone who is not in PLATFORM_OWNER_USER_IDS.
+       Styles are inline on purpose: nginx serves .html no-store but caches
+       .css for 7 days, and this page has no stylesheet to cache-bust. -->
+  <style>
+    :root {
+      --bg: #f6f7f9; --card: #ffffff; --text: #1d2330; --muted: #5d6677;
+      --line: #dde1e8; --accent: #2457d6; --ok: #1c7c48; --warn: #a15c00; --bad: #b42318;
+      --field: #ffffff;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #12151c; --card: #1b1f29; --text: #e8ebf1; --muted: #9aa3b5;
+        --line: #2c3240; --accent: #7aa2ff; --ok: #5fd19a; --warn: #f3b25a; --bad: #ff8a80;
+        --field: #12151c;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; background: var(--bg); color: var(--text);
+      font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+    main { max-width: 640px; margin: 0 auto; padding: 32px 20px 64px; }
+    h1 { font-size: 22px; margin: 0 0 4px; }
+    .lead { color: var(--muted); margin: 0 0 24px; }
+    .card {
+      background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+      padding: 20px; margin-bottom: 16px;
+    }
+    .card h2 { font-size: 16px; margin: 0 0 12px; }
+    .row { display: grid; grid-template-columns: 160px 1fr; gap: 12px; align-items: baseline;
+           padding: 10px 0; border-top: 1px solid var(--line); }
+    .row:first-of-type { border-top: 0; }
+    .row .name { font-weight: 600; }
+    .row .value { text-align: right; }
+    .row .value .link { display: block; margin: 2px 0 0 auto; }
+    .state { color: var(--muted); }
+    #status-line:empty { display: none; }
+    @media (max-width: 480px) {
+      .row { grid-template-columns: 1fr; gap: 2px; }
+      .row .value { text-align: left; }
+      .row .value .link { margin-left: 0; }
+    }
+    .state.ok { color: var(--ok); }
+    .state.warn { color: var(--warn); }
+    .state.bad { color: var(--bad); }
+    label { display: block; font-weight: 600; margin: 16px 0 6px; }
+    label:first-child { margin-top: 0; }
+    .hint { display: block; font-weight: 400; color: var(--muted); font-size: 13px; }
+    input[type=password], input[type=text] {
+      width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--line);
+      background: var(--field); color: var(--text); font: 14px ui-monospace, Menlo, Consolas, monospace;
+    }
+    fieldset { border: 0; padding: 0; margin: 16px 0 0; }
+    legend { font-weight: 600; padding: 0; margin-bottom: 6px; }
+    .choice { display: flex; gap: 8px; align-items: center; font-weight: 400; margin: 4px 0; }
+    .actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 20px; }
+    button {
+      font: inherit; padding: 9px 16px; border-radius: 8px; cursor: pointer;
+      border: 1px solid var(--line); background: var(--card); color: var(--text);
+    }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button.link { border: 0; background: none; color: var(--accent); padding: 0; font-size: 13px; }
+    button:disabled { opacity: .6; cursor: default; }
+    .message { margin: 12px 0 0; min-height: 1.5em; }
+    .message.ok { color: var(--ok); }
+    .message.bad { color: var(--bad); }
+    .notice { padding: 12px 14px; border-radius: 8px; border: 1px solid var(--warn);
+              color: var(--warn); margin-bottom: 16px; }
+    [hidden] { display: none !important; }
+    a { color: var(--accent); }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Payment keys</h1>
+    <p class="lead">NiuPay's keys for the whole platform. Only you can see this page.
+      Saved keys are encrypted and are never shown again, only their last four characters.</p>
+
+    <p id="status-line" class="message" role="status">Loading…</p>
+
+    <section id="signed-out" class="card" hidden>
+      <h2>Sign in first</h2>
+      <p>Sign in to the <a href="/">dashboard</a> with your owner account, then come back to this page.</p>
+    </section>
+
+    <section id="not-owner" class="card" hidden>
+      <h2>Not available</h2>
+      <p>This page is only for the platform owner.</p>
+    </section>
+
+    <div id="panel" hidden>
+      <p id="unreadable-notice" class="notice" hidden>
+        A saved key can no longer be read, because the server's SECRET_KEY has changed.
+        Paste it again below.
+      </p>
+
+      <section class="card" aria-labelledby="now-title">
+        <h2 id="now-title">In use now</h2>
+        <div class="row">
+          <span class="name">API key</span>
+          <span class="value"><span id="api_key-state" class="state"></span>
+            <button type="button" id="api_key-clear" class="link" hidden>Use .env instead</button></span>
+        </div>
+        <div class="row">
+          <span class="name">Notification secret</span>
+          <span class="value"><span id="notify_secret-state" class="state"></span>
+            <button type="button" id="notify_secret-clear" class="link" hidden>Use .env instead</button></span>
+        </div>
+        <div class="row">
+          <span class="name">Mode</span>
+          <span class="value"><span id="mode-state" class="state"></span>
+            <button type="button" id="mode-clear" class="link" hidden>Use .env instead</button></span>
+        </div>
+      </section>
+
+      <form id="keys-form" class="card" autocomplete="off" novalidate>
+        <h2>Change</h2>
+        <label for="api_key">API key
+          <span class="hint">From your NiuPay account. Leave empty to keep the current one.</span></label>
+        <input id="api_key" name="api_key" type="password" autocomplete="off"
+               spellcheck="false" maxlength="512">
+
+        <label for="notify_secret">Notification secret
+          <span class="hint">64 characters, from NiuPay. NiuPay signs its payment notifications with it.
+            Leave empty to keep the current one.</span></label>
+        <input id="notify_secret" name="notify_secret" type="password" autocomplete="off"
+               spellcheck="false" maxlength="512">
+
+        <fieldset>
+          <legend>Mode</legend>
+          <label class="choice"><input type="radio" name="mode" value="test">
+            Test: KNET's test terminal, no real money</label>
+          <label class="choice"><input type="radio" name="mode" value="live">
+            Live: customers pay real money</label>
+        </fieldset>
+
+        <div class="actions">
+          <button type="submit" class="primary" id="save">Save</button>
+          <button type="button" id="test">Test connection</button>
+        </div>
+        <p id="form-message" class="message" role="status" aria-live="polite"></p>
+      </form>
+    </div>
+  </main>
+  <script src="config.js"></script>
+  <script src="platform.js"></script>
+</body>
+</html>

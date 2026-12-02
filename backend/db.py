@@ -620,6 +620,19 @@ def _init_db_locked(conn) -> None:
             "ON payments(organization_id, tier, term_months) WHERE status='pending'"
         )
         cursor.execute("ALTER TABLE payments ADD COLUMN IF NOT EXISTS niupay_payment_link TEXT NULL")
+        # When NiuPay was last asked about a pending payment (GET api/payments),
+        # so the return page's poll and the background pass don't hammer it.
+        cursor.execute("ALTER TABLE payments ADD COLUMN IF NOT EXISTS niupay_checked_at TIMESTAMPTZ NULL")
+        # Platform-wide settings the owner pastes in (NiuPay's keys), not per org.
+        # value_enc is AES-GCM ciphertext from platform_settings.py, never plain text.
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS platform_settings (
+                name               TEXT PRIMARY KEY,
+                value_enc          TEXT NOT NULL,
+                updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+                updated_by_user_id INTEGER REFERENCES users (id) ON DELETE SET NULL
+            )
+        """)
 
         # ── Phase 2.5e: dayparting ──────────────────────────────────────
         cursor.execute("ALTER TABLE sites ADD COLUMN IF NOT EXISTS timezone TEXT NOT NULL DEFAULT 'Asia/Kuwait'")

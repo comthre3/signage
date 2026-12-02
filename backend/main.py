@@ -16,9 +16,9 @@ import uuid
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
-from typing import Optional
+from typing import Literal, Optional
 
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Header, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -29,6 +29,8 @@ import anyio
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 
+import billing
+import platform_settings
 from billing import create_knet_request
 import ratelimit
 from db import advisory_lock, init_db, execute, query_all, query_one, transaction, utc_now_iso
@@ -4679,6 +4681,26 @@ class BillingCheckoutRequest(BaseModel):
     term_months: int = Field(..., description="1, 6, or 12")
 
 
+# NiuPay's API guide (github.com/sreejesh-s/niupay, README) shapes this section:
+# a payment is delivered only on a CAPTURED that GET api/payments confirms; the
+# notification and the customer's return are prompts to ask, never the answer.
+BILLING_TRACKID_RE = re.compile(r"pay_[0-9a-f]{32}")
+# The return page polls /billing/status every 2 s; each poll may ask NiuPay,
+# but no more than once per this many seconds per payment.
+BILLING_POLL_GAP_SECONDS = 5
+# The background pass: how often, how old a payment must be before it is
+# looked at (the customer is likely still on KNET's page), how long between
+# two looks at the same payment, and how far back it reaches.
+BILLING_RECONCILE_SECONDS = 600
+BILLING_RECONCILE_MIN_AGE = timedelta(minutes=2)
+BILLING_RECONCILE_GAP_SECONDS = 300
+BILLING_RECONCILE_WINDOW = timedelta(days=3)
+# README: "one still pending an hour after it started was not paid". NiuPay
+# itself may take "about an hour" to ask KNET about a lost result, so wait
+# twice that; a CAPTURED that still arrives later is delivered anyway.
+BILLING_PENDING_EXPIRY = timedelta(hours=2)
+
+
 def _billing_callback_base() -> tuple[str, str]:
     api_base = os.environ.get("API_BASE_URL", "https://api.khanshoof.com").rstrip("/")
     app_base = os.environ.get("APP_URL",      "https://app.khanshoof.com").rstrip("/")
@@ -4692,22 +4714,171 @@ def _billing_callback_secret() -> str:
     return secret
 
 
-def _verify_billing_callback(raw_body: bytes, headers, query_secret: str) -> bool:
-    """Two-path auth: HMAC body signature (preferred) or query-string shared secret.
+def _niupay_notify_secret() -> str:
+    """NiuPay's notification secret: saved on /platform.html, else .env."""
+    return billing.notify_secret()
 
-    Fails closed if neither verifies. Constant-time compares throughout.
+
+def _verify_billing_callback(raw_body: bytes, headers, query_secret: str) -> bool:
+    """Is this notification from NiuPay?
+
+    NiuPay signs every notification (README, "Check the signature"). With its
+    notification secret configured, that signature is required and nothing
+    else will do. Without one, the older shared secret we put in the
+    responseUrl's query string still admits it. Constant-time compares only.
     """
-    webhook_secret = os.environ.get("BILLING_WEBHOOK_SECRET", "").strip()
-    sig_header = (headers.get("x-niupay-signature") or headers.get("x-webhook-signature") or "").strip()
-    if webhook_secret and sig_header:
-        expected = hmac.new(webhook_secret.encode(), raw_body, hashlib.sha256).hexdigest()
-        if hmac.compare_digest(expected, sig_header):
-            return True
+    notify_secret = _niupay_notify_secret()
+    if notify_secret:
+        return billing.verify_notification(
+            raw_body,
+            headers.get("x-niupay-timestamp", ""),
+            headers.get("x-niupay-signature", ""),
+            notify_secret,
+        )
     callback_secret = os.environ.get("NIUPAY_CALLBACK_SECRET", "")
     if callback_secret and query_secret:
-        if secrets.compare_digest(query_secret, callback_secret):
-            return True
+        return secrets.compare_digest(query_secret.encode("utf-8", "surrogateescape"),
+                                      callback_secret.encode())
     return False
+
+
+def _niupay_mismatch(row: dict, data: dict) -> str | None:
+    """Why NiuPay's record is not the payment we started, or None if it is."""
+    if str(data.get("trackid") or "") != row["trackid"]:
+        return "trackid differs"
+    if row["niupay_payment_id"] and str(data.get("paymentID") or "") != row["niupay_payment_id"]:
+        return "paymentID differs"
+    try:
+        amount = Decimal(str(data.get("amount")))
+    except ArithmeticError:
+        return "amount unreadable"
+    if amount != Decimal(row["amount_kwd"]):
+        return f"amount {data.get('amount')} is not {row['amount_kwd']}"
+    currency = str(data.get("currency") or "KWD").upper()
+    if currency != "KWD":
+        return f"currency {currency}"
+    return None
+
+
+def _claim_status_check(trackid: str, gap_seconds: int) -> bool:
+    """Take the turn to ask NiuPay about a pending payment, at most once per
+    gap_seconds across every worker and caller."""
+    return bool(execute(
+        """
+        UPDATE payments SET niupay_checked_at = now()
+         WHERE trackid = ? AND status = 'pending'
+           AND (niupay_checked_at IS NULL
+                OR niupay_checked_at < now() - make_interval(secs => ?))
+        """,
+        (trackid, gap_seconds),
+    ))
+
+
+def _fail_payment(trackid: str, result: str | None, data: dict | None) -> None:
+    data = data or {}
+    execute(
+        """
+        UPDATE payments
+           SET status='failed', niupay_result=?,
+               niupay_tranid=COALESCE(?, niupay_tranid), niupay_ref=COALESCE(?, niupay_ref),
+               updated_at=now()
+         WHERE trackid=? AND status='pending'
+        """,
+        (result, data.get("tranid") or None, data.get("ref") or None, trackid),
+    )
+
+
+def _capture_payment(row: dict, data: dict, request=None) -> None:
+    """Record a confirmed CAPTURED and give the org what it paid for, once."""
+    trackid = row["trackid"]
+    term = int(row["term_months"])
+    old_plan = None
+    # Two callers (a notification, a poll, the background pass) can both get
+    # here for one payment. Only the one whose UPDATE moves the row to
+    # captured extends the org, in the same transaction -- extending
+    # paid_through_at is not idempotent. A row we had marked failed is
+    # claimed too: NiuPay confirms the money was taken, so it is owed.
+    with transaction():
+        claimed = execute(
+            """
+            UPDATE payments
+               SET status='captured',
+                   niupay_result=?, niupay_tranid=?, niupay_ref=?,
+                   niupay_payment_id=COALESCE(niupay_payment_id, ?),
+                   updated_at=now()
+             WHERE trackid=? AND status <> 'captured'
+            """,
+            (data.get("result"), data.get("tranid"), data.get("ref"),
+             str(data["paymentID"]) if data.get("paymentID") else None, trackid),
+        )
+        if claimed:
+            old_plan_row = query_one("SELECT plan FROM organizations WHERE id = ? FOR UPDATE",
+                                     (row["organization_id"],))
+            old_plan = old_plan_row["plan"] if old_plan_row else None
+            # Paid time still left is credit, not forfeited (renewing early is
+            # what the renewal_7day email asks for). It carries over as-is on
+            # the same tier and is converted at the two tiers' monthly prices
+            # on a change of tier -- so an upgrade cannot buy the rest of a
+            # year at the dearer tier for one month's price. An 'active' org
+            # with no paid_through_at has no expiry (first-run org, admin
+            # override) and keeps none.
+            old_price = PLAN_PRICING_KWD.get(old_plan)
+            credit_ratio = float(old_price / PLAN_PRICING_KWD[row["tier"]]) if old_price else 1.0
+            execute(
+                """
+                UPDATE organizations
+                   SET plan               = ?,
+                       plan_term_months   = ?,
+                       screen_limit       = ?,
+                       subscription_status= 'active',
+                       paid_through_at    = CASE
+                           WHEN subscription_status = 'active' AND paid_through_at IS NULL THEN NULL
+                           ELSE now() + GREATEST(paid_through_at - now(), interval '0') * ?
+                                      + make_interval(days => ?)
+                       END
+                 WHERE id = ?
+                """,
+                (row["tier"], term, PLAN_SCREEN_LIMITS[row["tier"]], credit_ratio,
+                 term * TERM_DAYS, row["organization_id"]),
+            )
+    if claimed:
+        audit(request, action="billing.plan_change",
+              actor=None, organization_id=row["organization_id"],
+              target_type="organization", target_id=row["organization_id"],
+              details={"from_plan": old_plan, "to_plan": row["tier"], "term_months": term})
+
+
+def _settle_payment(row: dict, request=None) -> str:
+    """Ask NiuPay what became of one payment (GET api/payments) and record it.
+
+    Returns the payment's status afterwards. Raises billing.NiuPayError when
+    NiuPay cannot be asked, and then changes nothing.
+    """
+    if row["niupay_payment_id"]:
+        data = billing.get_payment(payment_id=row["niupay_payment_id"])
+    else:
+        data = billing.get_payment(trackid=row["trackid"])
+    result = str((data or {}).get("result") or "").strip().upper()
+
+    if result == "CAPTURED":
+        problem = _niupay_mismatch(row, data)
+        if problem:
+            logger.error("billing: NiuPay reports %s CAPTURED but %s; not delivered",
+                         row["trackid"], problem)
+            _fail_payment(row["trackid"], f"CAPTURED, {problem}"[:200], data)
+            return "failed"
+        _capture_payment(row, data, request)
+        return "captured"
+
+    if result in ("", "PENDING"):
+        created = row["created_at"]
+        if created and datetime.now(timezone.utc) - created > BILLING_PENDING_EXPIRY:
+            _fail_payment(row["trackid"], result or "NOT FOUND", data)
+            return "failed"
+        return row["status"]
+
+    _fail_payment(row["trackid"], data.get("result"), data)   # NOT CAPTURED, CANCELED, FAILED...
+    return "failed"
 
 
 @app.post("/billing/checkout")
@@ -4723,7 +4894,7 @@ def billing_checkout(
     amount_kwd, amount_usd = _compute_amounts(payload.tier, payload.term_months)
     org = org_id(user)
 
-    # Rate-limit: reuse pending row < 60 s old
+    # Rate-limit: reuse pending row < 60 s old (a double click, not a retry)
     existing = query_one(
         """
         SELECT trackid, niupay_payment_link FROM payments
@@ -4744,12 +4915,43 @@ def billing_checkout(
             "trackid": existing["trackid"],
         }
 
+    # README, "Check before charging again": an earlier attempt at this same
+    # purchase may have been paid with no word reaching us yet.
+    earlier = query_all(
+        """
+        SELECT * FROM payments
+         WHERE organization_id = ? AND tier = ? AND term_months = ?
+           AND status = 'pending' AND niupay_payment_id IS NOT NULL
+           AND created_at > now() - make_interval(secs => ?)
+         ORDER BY created_at DESC
+         LIMIT 3
+        """,
+        (org, payload.tier, payload.term_months, BILLING_RECONCILE_WINDOW.total_seconds()),
+    )
+    for row in earlier:
+        if not _claim_status_check(row["trackid"], BILLING_POLL_GAP_SECONDS):
+            continue
+        try:
+            outcome = _settle_payment(row)
+        except billing.NiuPayError as exc:
+            logger.warning("billing: status check before checkout failed: %s", exc)
+            break
+        if outcome == "captured":
+            raise HTTPException(
+                status_code=409,
+                detail="Your earlier payment for this plan went through. Refresh the page to see your plan.",
+            )
+
     trackid = "pay_" + secrets.token_hex(16)
     api_base, app_base = _billing_callback_base()
-    secret = _billing_callback_secret()
-    response_url = f"{api_base}/billing/callback/{trackid}?s={secret}"
-    success_url  = f"{app_base}/billing?status=success&trackid={trackid}"
-    error_url    = f"{app_base}/billing?status=error&trackid={trackid}"
+    if _niupay_notify_secret():
+        response_url = f"{api_base}/billing/callback/{trackid}"
+    else:
+        response_url = f"{api_base}/billing/callback/{trackid}?s={_billing_callback_secret()}"
+    # README: successUrl and errorUrl must carry no '?'. NiuPay appends
+    # ?paymentID=..., so the customer comes back through /billing/return.
+    success_url  = f"{api_base}/billing/return/{trackid}/success"
+    error_url    = f"{api_base}/billing/return/{trackid}/error"
 
     # Insert pending row FIRST so the callback can find it even if the request races
     execute(
@@ -4784,11 +4986,27 @@ def billing_checkout(
                  trackid))
         raise HTTPException(status_code=502, detail="Payment gateway rejected the request")
 
+    # README: paymentID is a 16-digit number; store it as text.
     execute(
         "UPDATE payments SET niupay_payment_id=?, niupay_payment_link=?, updated_at=now() WHERE trackid=?",
-        (payment_id, payment_link, trackid),
+        (str(payment_id) if payment_id is not None else None, payment_link, trackid),
     )
     return {"payment_url": payment_link, "trackid": trackid}
+
+
+@app.get("/billing/return/{trackid}/{outcome}")
+def billing_return(trackid: str, outcome: str) -> RedirectResponse:
+    """Where KNET sends the customer back: successUrl/errorUrl, plus the
+    ?paymentID=... NiuPay appends (or nothing, when KNET itself stopped the
+    payment). Hands the browser to the billing page, which polls the status;
+    nothing here is trusted or recorded."""
+    if outcome not in ("success", "error"):
+        raise HTTPException(status_code=404)
+    _, app_base = _billing_callback_base()
+    if not BILLING_TRACKID_RE.fullmatch(trackid):
+        return RedirectResponse(f"{app_base}/billing", status_code=303)
+    return RedirectResponse(f"{app_base}/billing?status={outcome}&trackid={trackid}",
+                            status_code=303)
 
 
 class BillingCallbackBody(BaseModel):
@@ -4807,10 +5025,11 @@ class BillingCallbackBody(BaseModel):
 async def billing_callback(request: Request, trackid: str, s: str = ""):
     raw_body = await request.body()
     if not _verify_billing_callback(raw_body, request.headers, s):
-        raise HTTPException(status_code=404)
-    # NiuPay's request endpoint accepts only form-encoding (see billing.py), so
-    # its callback may arrive as a form too: a form body and a JSON one get the
-    # same handling. Verification above is on the raw bytes either way.
+        # 401 names the problem in NiuPay's delivery log once notifications
+        # are signed; the older query-secret path keeps its no-leak 404.
+        raise HTTPException(status_code=401 if _niupay_notify_secret() else 404)
+    # NiuPay posts its notification as form fields (README). A JSON body gets
+    # the same handling. Verification above is on the raw bytes either way.
     content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
     if content_type in ("application/x-www-form-urlencoded", "multipart/form-data"):
         form = await request.form()
@@ -4831,74 +5050,22 @@ async def billing_callback(request: Request, trackid: str, s: str = ""):
     if not row:
         return {"ok": True}   # no-leak 200
 
-    if row["status"] in ("captured", "failed"):
+    # README: key the handler on paymentID.
+    if body.paymentID and row["niupay_payment_id"] and body.paymentID != row["niupay_payment_id"]:
+        raise HTTPException(status_code=400, detail="paymentID mismatch")
+
+    if row["status"] == "captured":
         return {"ok": True}   # idempotent
 
-    captured = (body.result or "").upper() == "CAPTURED"
-    if captured:
-        term = int(row["term_months"])
-        # The status check above is only a fast path: two deliveries of one
-        # callback can both pass it. Only the one whose UPDATE moves the row out
-        # of pending extends the org, in the same transaction -- extending
-        # paid_through_at is not idempotent.
-        with transaction():
-            claimed = execute(
-                """
-                UPDATE payments
-                   SET status='captured',
-                       niupay_result=?, niupay_tranid=?, niupay_ref=?, niupay_payment_id=?,
-                       updated_at=now()
-                 WHERE trackid=? AND status NOT IN ('captured', 'failed')
-                """,
-                (body.result, body.tranid, body.ref, body.paymentID, trackid),
-            )
-            if claimed:
-                old_plan_row = query_one("SELECT plan FROM organizations WHERE id = ? FOR UPDATE",
-                                         (row["organization_id"],))
-                old_plan = old_plan_row["plan"] if old_plan_row else None
-                # Paid time still left is credit, not forfeited (renewing early is
-                # what the renewal_7day email asks for). It carries over as-is on
-                # the same tier and is converted at the two tiers' monthly prices
-                # on a change of tier -- so an upgrade cannot buy the rest of a
-                # year at the dearer tier for one month's price. An 'active' org
-                # with no paid_through_at has no expiry (first-run org, admin
-                # override) and keeps none.
-                old_price = PLAN_PRICING_KWD.get(old_plan)
-                credit_ratio = float(old_price / PLAN_PRICING_KWD[row["tier"]]) if old_price else 1.0
-                execute(
-                    """
-                    UPDATE organizations
-                       SET plan               = ?,
-                           plan_term_months   = ?,
-                           screen_limit       = ?,
-                           subscription_status= 'active',
-                           paid_through_at    = CASE
-                               WHEN subscription_status = 'active' AND paid_through_at IS NULL THEN NULL
-                               ELSE now() + GREATEST(paid_through_at - now(), interval '0') * ?
-                                          + make_interval(days => ?)
-                           END
-                     WHERE id = ?
-                    """,
-                    (row["tier"], term, PLAN_SCREEN_LIMITS[row["tier"]], credit_ratio,
-                     term * TERM_DAYS, row["organization_id"]),
-                )
-        if claimed:
-            audit(request, action="billing.plan_change",
-                  actor=None, organization_id=row["organization_id"],
-                  target_type="organization", target_id=row["organization_id"],
-                  details={"from_plan": old_plan, "to_plan": row["tier"], "term_months": term})
-    else:
-        execute(
-            """
-            UPDATE payments
-               SET status='failed',
-                   niupay_result=?, niupay_tranid=?, niupay_ref=?, niupay_payment_id=?,
-                   updated_at=now()
-             WHERE trackid=? AND status NOT IN ('captured', 'failed')
-            """,
-            (body.result, body.tranid, body.ref, body.paymentID, trackid),
-        )
-
+    # The notification's own `result` is a prompt, not the answer: README,
+    # "Deliver only on a confirmed CAPTURED".
+    try:
+        await anyio.to_thread.run_sync(_settle_payment, row, request)
+    except billing.NiuPayError as exc:
+        logger.warning("billing: status check for %s failed: %s", trackid, exc)
+        # Not 2xx, so NiuPay sends it again (when retries are on for us);
+        # the return page's poll and the background pass ask again anyway.
+        raise HTTPException(status_code=503, detail="Payment status unavailable")
     return {"ok": True}
 
 
@@ -4907,6 +5074,14 @@ def billing_status(trackid: str, user: dict = Depends(get_current_user)) -> dict
     row = query_one("SELECT * FROM payments WHERE trackid = ?", (trackid,))
     if not row or row["organization_id"] != org_id(user):
         raise HTTPException(status_code=404, detail="Unknown trackid")
+    # The customer is back from KNET and waiting: if NiuPay's notification has
+    # not settled the payment yet, ask NiuPay directly.
+    if row["status"] == "pending" and _claim_status_check(trackid, BILLING_POLL_GAP_SECONDS):
+        try:
+            _settle_payment(row)
+        except billing.NiuPayError as exc:
+            logger.warning("billing: status check for %s failed: %s", trackid, exc)
+        row = query_one("SELECT * FROM payments WHERE trackid = ?", (trackid,))
     org = query_one("SELECT paid_through_at FROM organizations WHERE id = ?", (row["organization_id"],))
     return {
         "status":               row["status"],
@@ -4916,6 +5091,48 @@ def billing_status(trackid: str, user: dict = Depends(get_current_user)) -> dict
         "amount_usd_display":   str(row["amount_usd_display"]),
         "paid_through_at":      org["paid_through_at"].isoformat() if org and org.get("paid_through_at") else None,
     }
+
+
+def _billing_reconcile_once() -> int:
+    """Ask NiuPay about payments still pending after a few minutes, so none
+    waits forever on a notification that never came. Returns how many settled."""
+    rows = query_all(
+        """
+        SELECT * FROM payments
+         WHERE status = 'pending'
+           AND created_at < now() - make_interval(secs => ?)
+           AND created_at > now() - make_interval(secs => ?)
+         ORDER BY created_at
+         LIMIT 100
+        """,
+        (BILLING_RECONCILE_MIN_AGE.total_seconds(), BILLING_RECONCILE_WINDOW.total_seconds()),
+    )
+    settled = 0
+    for row in rows:
+        if not _claim_status_check(row["trackid"], BILLING_RECONCILE_GAP_SECONDS):
+            continue
+        try:
+            if _settle_payment(row) != "pending":
+                settled += 1
+        except billing.NiuPayError as exc:
+            # A wrong key or a dead network fails every lookup alike.
+            logger.warning("billing reconcile stopped: %s", exc)
+            break
+    return settled
+
+
+async def _billing_reconcile_loop():
+    while True:
+        await asyncio.sleep(BILLING_RECONCILE_SECONDS)
+        try:
+            await anyio.to_thread.run_sync(_billing_reconcile_once)
+        except Exception as exc:
+            logger.warning("billing_reconcile_loop_failed: %s", exc)
+
+
+@app.on_event("startup")
+async def _start_billing_reconcile_loop():
+    asyncio.create_task(_billing_reconcile_loop())
 
 
 @app.get("/billing/history")
@@ -4941,3 +5158,122 @@ def billing_history(user: dict = Depends(require_roles("admin"))) -> list[dict]:
         }
         for r in rows
     ]
+
+
+# ── Platform owner: NiuPay's keys (/platform.html) ──────────────────
+#
+# These keys are the platform's, not any organization's, so no org role
+# reaches them. Only the user ids listed in PLATFORM_OWNER_USER_IDS can, and
+# only from a dashboard session (never with an API key or OAuth token).
+# Everyone else gets the same 404 as an unknown path. The list holds ids, not
+# usernames: an org admin can create a user under any free username, so a
+# mistyped or deleted owner name could be claimed, while a user id is never
+# reused. Keys go in and never come back out (platform_settings.describe).
+
+PLATFORM_NIUPAY_FIELDS = {
+    "api_key":       "niupay_api_key",
+    "notify_secret": "niupay_notify_secret",
+    "mode":          "niupay_mode",
+}
+_PLATFORM_API_KEY_RE = re.compile(r"[\x21-\x7e]{8,256}")
+# README: "a 64-character hex string".
+_PLATFORM_NOTIFY_SECRET_RE = re.compile(r"[0-9a-fA-F]{64}")
+# Made up, so NiuPay answers 404 to a good key and 401 to a bad one.
+PLATFORM_CONNECTION_TEST_TRACKID = "khanshoof-connection-test"
+
+
+def _platform_owner_ids() -> set[int]:
+    raw = os.environ.get("PLATFORM_OWNER_USER_IDS", "")
+    return {int(part) for part in re.split(r"[\s,;]+", raw) if part.isdigit()}
+
+
+def require_platform_owner(user: dict = Depends(get_current_user)) -> dict:
+    if user["id"] not in _platform_owner_ids():
+        raise HTTPException(status_code=404, detail="Not Found")
+    return user
+
+
+class PlatformNiuPayUpdate(BaseModel):
+    api_key:       Optional[str] = Field(None, max_length=512)
+    notify_secret: Optional[str] = Field(None, max_length=512)
+    mode:          Optional[Literal["test", "live"]] = None
+
+
+def _platform_niupay_view() -> dict:
+    mode = platform_settings.describe("niupay_mode")
+    return {
+        "api_key":       platform_settings.describe("niupay_api_key"),
+        "notify_secret": platform_settings.describe("niupay_notify_secret"),
+        "mode": {"value": "live" if billing.mode() == 2 else "test",
+                 "source": mode["source"] or "default"},
+    }
+
+
+@app.get("/platform/niupay")
+def platform_niupay_get(owner: dict = Depends(require_platform_owner)) -> dict:
+    return _platform_niupay_view()
+
+
+@app.put("/platform/niupay")
+def platform_niupay_put(
+    request: Request,
+    payload: PlatformNiuPayUpdate,
+    owner: dict = Depends(require_platform_owner),
+) -> dict:
+    api_key = payload.api_key.strip() if payload.api_key is not None else None
+    notify_secret = payload.notify_secret.strip() if payload.notify_secret is not None else None
+    if api_key is None and notify_secret is None and payload.mode is None:
+        raise http_error(400, "platform.nothing_to_change", "Paste a key or pick a mode.")
+    if api_key is not None and not _PLATFORM_API_KEY_RE.fullmatch(api_key):
+        raise http_error(400, "platform.bad_api_key",
+                         "That doesn't look like a NiuPay API key: 8 to 256 characters, no spaces.")
+    if notify_secret is not None and not _PLATFORM_NOTIFY_SECRET_RE.fullmatch(notify_secret):
+        raise http_error(400, "platform.bad_notify_secret",
+                         "NiuPay's notification secret is 64 characters, each 0-9 or a-f.")
+    changed = []
+    if api_key is not None:
+        platform_settings.put("niupay_api_key", api_key, user_id=owner["id"])
+        changed.append("api_key")
+    if notify_secret is not None:
+        platform_settings.put("niupay_notify_secret", notify_secret, user_id=owner["id"])
+        changed.append("notify_secret")
+    details: dict = {"changed": changed}
+    if payload.mode is not None:
+        platform_settings.put("niupay_mode", "2" if payload.mode == "live" else "1",
+                              user_id=owner["id"])
+        changed.append("mode")
+        details["mode"] = payload.mode
+    audit(request, action="platform.niupay.update", actor=owner, details=details)
+    return _platform_niupay_view()
+
+
+@app.delete("/platform/niupay/{field}")
+def platform_niupay_clear(
+    request: Request,
+    field: str,
+    owner: dict = Depends(require_platform_owner),
+) -> dict:
+    """Forget a saved value, so the .env one applies again."""
+    name = PLATFORM_NIUPAY_FIELDS.get(field)
+    if name is None:
+        raise HTTPException(status_code=404, detail="Not Found")
+    if platform_settings.clear(name):
+        audit(request, action="platform.niupay.clear", actor=owner, details={"field": field})
+    return _platform_niupay_view()
+
+
+@app.post("/platform/niupay/test")
+def platform_niupay_test(owner: dict = Depends(require_platform_owner)) -> dict:
+    """Ask NiuPay about a payment that doesn't exist: read-only, no money moves.
+    "Not found" means NiuPay accepted the key; 401 means it didn't."""
+    if not billing.api_key():
+        return {"ok": False, "result": "no_key", "message": "No API key is set."}
+    try:
+        billing.get_payment(trackid=PLATFORM_CONNECTION_TEST_TRACKID)
+    except billing.NiuPayAuthError:
+        return {"ok": False, "result": "key_rejected",
+                "message": "NiuPay refused this API key."}
+    except billing.NiuPayError as exc:
+        return {"ok": False, "result": "unreachable",
+                "message": f"No answer from NiuPay ({exc}). Try again in a minute."}
+    return {"ok": True, "result": "key_ok", "message": "NiuPay accepted this API key."}
